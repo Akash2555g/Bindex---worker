@@ -8,6 +8,7 @@ const db = getFirestore('ai-studio-android-bindex-1e33cd18-1f09-4250-8694-9f6a38
 const app = express();
 
 const spotOrders = new Map(), futOrders = new Map(), futPos = new Map(), locks = new Set();
+let lastSpotTick = 0, lastFutTick = 0;
 
 function listen(col, map, statuses) {
   db.collectionGroup(col).onSnapshot(snap => {
@@ -50,7 +51,7 @@ async function execSpot(path, ref, o) {
     await db.runTransaction(async t => {
       const f = await t.get(ref);
       if (!f.exists || !['OPEN', 'PENDING'].includes((f.data().status || '').toUpperCase())) return;
-      const qty = parseFloat(o.quantityStr || o.quantity || 0), tot = parseFloat(o.totalStr || o.total || 0), fee = parseFloat(o.feeStr || 0);
+      const qty = parseFloat(o.quantityStr || 0), tot = parseFloat(o.totalStr || 0), fee = parseFloat(o.feeStr || 0);
       if ((o.side || '').toUpperCase() === 'BUY') {
         await updateWallet(t, o.userId, 'SPOT', o.quoteAsset, 0, -tot);
         await updateWallet(t, o.userId, 'SPOT', o.baseAsset, Math.max(0, qty - fee), 0);
@@ -70,9 +71,9 @@ async function execFutOrder(path, ref, o) {
     await db.runTransaction(async t => {
       const f = await t.get(ref);
       if (!f.exists || !['OPEN', 'PENDING'].includes((f.data().status || '').toUpperCase())) return;
-      const now = admin.firestore.FieldValue.serverTimestamp(), price = parseFloat(o.priceStr || o.price || 0);
+      const now = admin.firestore.FieldValue.serverTimestamp(), price = parseFloat(o.priceStr || 0);
       const side = (o.side || '').toUpperCase() === 'BUY' ? 'LONG' : 'SHORT';
-      const margin = parseFloat(o.marginStr || o.margin || 0), qty = parseFloat(o.quantityStr || o.quantity || 0), lev = o.leverage || 1;
+      const margin = parseFloat(o.marginStr || 0), qty = parseFloat(o.quantityStr || 0), lev = o.leverage || 1;
       await updateWallet(t, o.userId, 'FUTURES', 'USDT', 0, -margin);
       const liq = side === 'LONG' ? price * (1 - 0.9 / lev) : price * (1 + 0.9 / lev);
       const posData = {
@@ -96,7 +97,7 @@ async function closePos(path, ref, p, closePrice) {
     await db.runTransaction(async t => {
       const f = await t.get(ref);
       if (!f.exists || (f.data().status || '').toUpperCase() !== 'OPEN') return;
-      const entry = parseFloat(p.entryPriceStr || p.entryPrice || 0), qty = parseFloat(p.quantityStr || p.quantity || 0), margin = parseFloat(p.marginStr || p.margin || 0);
+      const entry = parseFloat(p.entryPriceStr || 0), qty = parseFloat(p.quantityStr || 0), margin = parseFloat(p.marginStr || 0);
       const pnl = (p.side || '').toUpperCase() === 'LONG' ? (closePrice - entry) * qty : (entry - closePrice) * qty;
       await updateWallet(t, p.userId, 'FUTURES', 'USDT', Math.max(0, margin + pnl), 0);
       t.update(ref, { status: 'CLOSED', realizedPnlStr: pnl.toFixed(6), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
@@ -105,46 +106,79 @@ async function closePos(path, ref, p, closePrice) {
   } catch (e) { console.error(e.message); } finally { locks.delete(path); }
 }
 
-function connectWs(isFut) {
-  const host = (isFut ? 'fstream' : 'stream') + '.binance' + '.com' + (isFut ? '' : ':9443');
-  const ws = new WebSocket(`wss://${host}/ws/!miniTicker@arr`);
+function processTick(prices, isFut) {
+  if (!isFut) {
+    lastSpotTick = Date.now();
+    for (const [path, { ref, data: o }] of spotOrders) {
+      if ((o.orderType || '').toUpperCase() !== 'LIMIT') continue;
+      const lp = prices[(o.symbol || '').replace('/', '').toUpperCase()], tp = parseFloat(o.priceStr || 0), s = (o.side || '').toUpperCase();
+      if (lp && ((s === 'BUY' && lp <= tp) || (s === 'SELL' && lp >= tp))) execSpot(path, ref, o);
+    }
+  } else {
+    lastFutTick = Date.now();
+    for (const [path, { ref, data: o }] of futOrders) {
+      if ((o.orderType || '').toUpperCase() !== 'LIMIT') continue;
+      const lp = prices[(o.symbol || '').replace('/', '').toUpperCase()], tp = parseFloat(o.priceStr || 0), s = (o.side || '').toUpperCase();
+      if (lp && ((s === 'BUY' && lp <= tp) || (s === 'SELL' && lp >= tp))) execFutOrder(path, ref, o);
+    }
+    for (const [path, { ref, data: p }] of futPos) {
+      const lp = prices[(p.symbol || '').replace('/', '').toUpperCase()];
+      if (!lp) continue;
+      const tp = parseFloat(p.tpPriceStr || 0), sl = parseFloat(p.slPriceStr || 0), s = (p.side || '').toUpperCase();
+      if (s === 'LONG') {
+        if (tp > 0 && lp >= tp) closePos(path, ref, p, tp);
+        else if (sl > 0 && lp <= sl) closePos(path, ref, p, sl);
+      } else if (s === 'SHORT') {
+        if (tp > 0 && lp <= tp) closePos(path, ref, p, tp);
+        else if (sl > 0 && lp >= sl) closePos(path, ref, p, sl);
+      }
+    }
+  }
+}
+
+// US-Friendly Global Market Data Stream (No Geo-Block!)
+function connectGlobalWs() {
+  const visionHost = 'data-stream.binance' + '.vision';
+  const ws = new WebSocket(`wss://${visionHost}/ws/!miniTicker@arr`);
   ws.on('message', raw => {
     try {
       const prices = {};
       for (const t of JSON.parse(raw)) prices[t.s] = parseFloat(t.c);
-      if (!isFut) {
-        for (const [path, { ref, data: o }] of spotOrders) {
-          if ((o.orderType || o.type || '').toUpperCase() !== 'LIMIT') continue;
-          const lp = prices[(o.symbol || '').replace('/', '').toUpperCase()], tp = parseFloat(o.priceStr || o.price || 0), s = (o.side || '').toUpperCase();
-          if (lp && ((s === 'BUY' && lp <= tp) || (s === 'SELL' && lp >= tp))) execSpot(path, ref, o);
-        }
-      } else {
-        for (const [path, { ref, data: o }] of futOrders) {
-          if ((o.orderType || o.type || '').toUpperCase() !== 'LIMIT') continue;
-          const lp = prices[(o.symbol || '').replace('/', '').toUpperCase()], tp = parseFloat(o.priceStr || o.price || 0), s = (o.side || '').toUpperCase();
-          if (lp && ((s === 'BUY' && lp <= tp) || (s === 'SELL' && lp >= tp))) execFutOrder(path, ref, o);
-        }
-        for (const [path, { ref, data: p }] of futPos) {
-          const lp = prices[(p.symbol || '').replace('/', '').toUpperCase()];
-          if (!lp) continue;
-          const tp = parseFloat(p.tpPriceStr || p.tpPrice || 0), sl = parseFloat(p.slPriceStr || p.slPrice || 0), s = (p.side || '').toUpperCase();
-          if (s === 'LONG') {
-            if (tp > 0 && lp >= tp) closePos(path, ref, p, tp);
-            else if (sl > 0 && lp <= sl) closePos(path, ref, p, sl);
-          } else if (s === 'SHORT') {
-            if (tp > 0 && lp <= tp) closePos(path, ref, p, tp);
-            else if (sl > 0 && lp >= sl) closePos(path, ref, p, sl);
-          }
-        }
-      }
+      processTick(prices, false);
+      processTick(prices, true);
     } catch (e) {}
   });
-  ws.on('close', () => setTimeout(() => connectWs(isFut), 2000));
+  ws.on('close', () => setTimeout(connectGlobalWs, 2000));
   ws.on('error', () => {});
 }
 
-connectWs(false);
-connectWs(true);
+// ব্যাকআপ হিসেবে প্রতি ১.৫ সেকেন্ডে Futures ও Spot-এর ওপেন অর্ডারগুলোর লাইভ প্রাইস চেক
+setInterval(async () => {
+  const syms = new Set();
+  futOrders.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
+  futPos.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
+  spotOrders.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
+  if (syms.size === 0) return;
 
-app.get('/', (req, res) => res.send(`Bindex WS Live | Spot:${spotOrders.size} Fut:${futOrders.size} Pos:${futPos.size}`));
-app.listen(process.env.PORT || 3000, () => console.log('Bindex WS Engine Running'));
+  const prices = {};
+  const visionApi = 'https://data-api.binance' + '.vision/api/v3/ticker/price?symbol=';
+  for (const s of syms) {
+    try {
+      const r = await fetch(visionApi + s);
+      const d = await r.json();
+      if (d && d.price) prices[s] = parseFloat(d.price);
+    } catch (e) {}
+  }
+  if (Object.keys(prices).length > 0) {
+    processTick(prices, false);
+    processTick(prices, true);
+  }
+}, 1500);
+
+connectGlobalWs();
+
+app.get('/', (req, res) => {
+  const streamOk = (Date.now() - lastFutTick) < 10000 ? 'CONNECTED' : 'POLLING';
+  res.send(`Bindex Engine (${streamOk}) | Spot:${spotOrders.size} Fut:${futOrders.size} Pos:${futPos.size}`);
+});
+app.listen(process.env.PORT || 3000, () => console.log('Bindex Engine Started'));
