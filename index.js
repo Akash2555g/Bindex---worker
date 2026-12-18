@@ -8,8 +8,8 @@ const db = getFirestore('ai-studio-android-bindex-1e33cd18-1f09-4250-8694-9f6a38
 const app = express();
 
 const spotOrders = new Map(), futOrders = new Map(), futPos = new Map(), locks = new Set();
-const livePrices = new Map();
-let wsStatus = 'CONNECTING', lastErr = 'None';
+const spotPrices = new Map(), futPrices = new Map();
+let lastErr = 'None';
 
 function listen(col, map, statuses) {
   db.collectionGroup(col).onSnapshot(snap => {
@@ -32,8 +32,8 @@ async function updateWallet(t, uid, type, asset, availDelta, lockDelta) {
   if (!snap.empty) {
     const d = snap.docs[0].data();
     t.update(snap.docs[0].ref, {
-      availableStr: Math.max(0, parseFloat(d.availableStr || d.available || 0) + availDelta).toFixed(8),
-      lockedStr: Math.max(0, parseFloat(d.lockedStr || d.locked || 0) + lockDelta).toFixed(8),
+      availableStr: Math.max(0, parseFloat(d.availableStr || 0) + availDelta).toFixed(8),
+      lockedStr: Math.max(0, parseFloat(d.lockedStr || 0) + lockDelta).toFixed(8),
       updatedAt: now
     });
   } else {
@@ -63,7 +63,7 @@ async function execSpot(path, ref, o) {
       t.update(ref, { status: 'FILLED', filledQuantityStr: String(qty), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
     });
     spotOrders.delete(path);
-  } catch (e) { lastErr = 'SpotExec:' + e.message; } finally { locks.delete(path); }
+  } catch (e) { lastErr = 'Spot:' + e.message; } finally { locks.delete(path); }
 }
 
 async function execFutOrder(path, ref, o) {
@@ -89,7 +89,7 @@ async function execFutOrder(path, ref, o) {
       t.update(ref, { status: 'FILLED', updatedAt: now });
     });
     futOrders.delete(path);
-  } catch (e) { lastErr = 'FutExec:' + e.message; } finally { locks.delete(path); }
+  } catch (e) { lastErr = 'Fut:' + e.message; } finally { locks.delete(path); }
 }
 
 async function closePos(path, ref, p, closePrice) {
@@ -104,24 +104,25 @@ async function closePos(path, ref, p, closePrice) {
       t.update(ref, { status: 'CLOSED', realizedPnlStr: pnl.toFixed(6), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
     });
     futPos.delete(path);
-  } catch (e) { lastErr = 'ClosePos:' + e.message; } finally { locks.delete(path); }
+  } catch (e) { lastErr = 'Pos:' + e.message; } finally { locks.delete(path); }
 }
 
 function evaluateAll() {
   for (const [path, { ref, data: o }] of spotOrders) {
     if ((o.orderType || '').toUpperCase() !== 'LIMIT') continue;
-    const lp = livePrices.get((o.symbol || '').replace('/', '').toUpperCase());
-    const tp = parseFloat(o.priceStr || 0), s = (o.side || '').toUpperCase();
+    const sym = (o.symbol || '').replace('/', '').toUpperCase();
+    const lp = spotPrices.get(sym) || futPrices.get(sym), tp = parseFloat(o.priceStr || 0), s = (o.side || '').toUpperCase();
     if (lp && ((s === 'BUY' && lp <= tp) || (s === 'SELL' && lp >= tp))) execSpot(path, ref, o);
   }
   for (const [path, { ref, data: o }] of futOrders) {
     if ((o.orderType || '').toUpperCase() !== 'LIMIT') continue;
-    const lp = livePrices.get((o.symbol || '').replace('/', '').toUpperCase());
-    const tp = parseFloat(o.priceStr || 0), s = (o.side || '').toUpperCase();
+    const sym = (o.symbol || '').replace('/', '').toUpperCase();
+    const lp = futPrices.get(sym) || spotPrices.get(sym), tp = parseFloat(o.priceStr || 0), s = (o.side || '').toUpperCase();
     if (lp && ((s === 'BUY' && lp <= tp) || (s === 'SELL' && lp >= tp))) execFutOrder(path, ref, o);
   }
   for (const [path, { ref, data: p }] of futPos) {
-    const lp = livePrices.get((p.symbol || '').replace('/', '').toUpperCase());
+    const sym = (p.symbol || '').replace('/', '').toUpperCase();
+    const lp = futPrices.get(sym) || spotPrices.get(sym);
     if (!lp) continue;
     const tp = parseFloat(p.tpPriceStr || 0), sl = parseFloat(p.slPriceStr || 0), s = (p.side || '').toUpperCase();
     if (s === 'LONG') {
@@ -134,41 +135,75 @@ function evaluateAll() {
   }
 }
 
-// १. Binance Vision WebSocket (মিলিসেকেন্ড আপডেট)
-function connectWs() {
+function connectGlobalSpot() {
   const ws = new WebSocket('wss://data-stream.' + 'binance.vision/ws/!miniTicker@arr');
-  ws.on('open', () => { wsStatus = 'WS_ACTIVE'; });
   ws.on('message', raw => {
     try {
-      for (const t of JSON.parse(raw)) livePrices.set(t.s, parseFloat(t.c));
+      for (const t of JSON.parse(raw)) spotPrices.set(t.s, parseFloat(t.c));
       evaluateAll();
     } catch (e) {}
   });
-  ws.on('close', () => { wsStatus = 'RECONNECTING'; setTimeout(connectWs, 2000); });
-  ws.on('error', e => { wsStatus = 'WS_ERR'; lastErr = 'WS:' + e.message; });
+  ws.on('close', () => setTimeout(connectGlobalSpot, 2000));
+  ws.on('error', () => {});
 }
 
-// ২. আল্ট্রা-ফাস্ট ০.৮ সেকেন্ড REST API ব্যাকআপ (যেকোনো জায়গা থেকে কাজ করে)
+function connectGlobalFutures() {
+  const ws = new WebSocket('wss://stream.' + 'bybit' + '.com/v5/public/linear');
+  let timer;
+  ws.on('open', () => {
+    timer = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ op: 'ping' }));
+      const syms = new Set(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'STARUSDT']);
+      futOrders.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
+      futPos.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
+      ws.send(JSON.stringify({ op: 'subscribe', args: [...syms].map(s => `tickers.${s}`) }));
+    }, 2500);
+  });
+  ws.on('message', raw => {
+    try {
+      const msg = JSON.parse(raw);
+      if (msg.data && msg.data.symbol && msg.data.lastPrice) {
+        futPrices.set(msg.data.symbol, parseFloat(msg.data.lastPrice));
+        evaluateAll();
+      }
+    } catch (e) {}
+  });
+  ws.on('close', () => { clearInterval(timer); setTimeout(connectGlobalFutures, 2000); });
+  ws.on('error', () => {});
+}
+
 setInterval(async () => {
   const syms = new Set(['BTCUSDT']);
   futOrders.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
   futPos.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
   spotOrders.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
 
-  const apiHost = 'https://data-api.' + 'binance.vision/api/v3/ticker/price?symbol=';
+  const bybitUrl = 'https://api.' + 'bybit' + '.com/v5/market/tickers?category=linear&symbol=';
+  const visionUrl = 'https://data-api.' + 'binance.vision/api/v3/ticker/price?symbol=';
+
   await Promise.all([...syms].map(async s => {
     try {
-      const r = await fetch(apiHost + s);
-      const d = await r.json();
-      if (d && d.price) livePrices.set(s, parseFloat(d.price));
-    } catch (e) { lastErr = 'Fetch:' + e.message; }
+      const r1 = await fetch(bybitUrl + s);
+      const d1 = await r1.json();
+      if (d1?.result?.list?.[0]?.lastPrice) { futPrices.set(s, parseFloat(d1.result.list[0].lastPrice)); return; }
+    } catch (e) {}
+    try {
+      const r2 = await fetch(visionUrl + s);
+      const d2 = await r2.json();
+      if (d2?.price) spotPrices.set(s, parseFloat(d2.price));
+    } catch (e) {}
   }));
   evaluateAll();
-}, 800);
+}, 700);
 
-connectWs();
+connectGlobalSpot();
+connectGlobalFutures();
 
 app.get('/', (req, res) => {
-  res.send(`Status: ${wsStatus} | BTC: ${livePrices.get('BTCUSDT') || 'N/A'} | Spot:${spotOrders.size} Fut:${futOrders.size} Pos:${futPos.size} | Err: ${lastErr}`);
+  const tracked = [];
+  futOrders.forEach(v => tracked.push(`${v.data.symbol}:${futPrices.get(v.data.symbol) || spotPrices.get(v.data.symbol) || 'N/A'}`));
+  futPos.forEach(v => tracked.push(`${v.data.symbol}:${futPrices.get(v.data.symbol) || spotPrices.get(v.data.symbol) || 'N/A'}`));
+  res.send(`Global Engine | BTC:${futPrices.get('BTCUSDT') || 'N/A'} | Tracked:[${tracked.join(', ')}] | Spot:${spotOrders.size} Fut:${futOrders.size} Pos:${futPos.size} | Err:${lastErr}`);
 });
 app.listen(process.env.PORT || 3000);
