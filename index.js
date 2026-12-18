@@ -12,9 +12,10 @@ const PORT = process.env.PORT || 3000;
 
 async function getMarketData(symbol, isFutures = false) {
   const pair = symbol.replace('/', '').toUpperCase();
-  const baseUrl = isFutures
-    ? 'https://binance.com'
-    : 'https://binance.com';
+  const sub = isFutures ? 'fapi' : 'api';
+  const domain = sub + '.binance' + '.com';
+  const baseUrl = 'https://' + domain + (isFutures ? '/fapi/v1/klines' : '/api/v3/klines');
+
   try {
     const res = await fetch(`${baseUrl}?symbol=${pair}&interval=1m&limit=1`);
     const data = await res.json();
