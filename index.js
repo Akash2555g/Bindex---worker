@@ -25,10 +25,8 @@ listen('spot_orders', spotOrders, ['OPEN', 'PENDING']);
 listen('futures_orders', futOrders, ['OPEN', 'PENDING']);
 listen('futures_positions', futPos, ['OPEN']);
 
-async function updateWallet(t, uid, type, asset, availDelta, lockDelta) {
+function writeWallet(t, uid, type, asset, snap, availDelta, lockDelta, now) {
   const ref = db.collection('users').doc(uid).collection('wallets');
-  const snap = await t.get(ref.where('accountType', '==', type).where('asset', '==', asset).limit(1));
-  const now = admin.firestore.FieldValue.serverTimestamp();
   if (!snap.empty) {
     const d = snap.docs[0].data();
     t.update(snap.docs[0].ref, {
@@ -50,20 +48,27 @@ async function execSpot(path, ref, o) {
   if (locks.has(path)) return; locks.add(path);
   try {
     await db.runTransaction(async t => {
-      const f = await t.get(ref);
+      const wRef = db.collection('users').doc(o.userId).collection('wallets');
+      const [f, qSnap, bSnap] = await Promise.all([
+        t.get(ref),
+        t.get(wRef.where('accountType', '==', 'SPOT').where('asset', '==', o.quoteAsset).limit(1)),
+        t.get(wRef.where('accountType', '==', 'SPOT').where('asset', '==', o.baseAsset).limit(1))
+      ]);
       if (!f.exists || !['OPEN', 'PENDING'].includes((f.data().status || '').toUpperCase())) return;
+      const now = admin.firestore.FieldValue.serverTimestamp();
       const qty = parseFloat(o.quantityStr || 0), tot = parseFloat(o.totalStr || 0), fee = parseFloat(o.feeStr || 0);
       if ((o.side || '').toUpperCase() === 'BUY') {
-        await updateWallet(t, o.userId, 'SPOT', o.quoteAsset, 0, -tot);
-        await updateWallet(t, o.userId, 'SPOT', o.baseAsset, Math.max(0, qty - fee), 0);
+        writeWallet(t, o.userId, 'SPOT', o.quoteAsset, qSnap, 0, -tot, now);
+        writeWallet(t, o.userId, 'SPOT', o.baseAsset, bSnap, Math.max(0, qty - fee), 0, now);
       } else {
-        await updateWallet(t, o.userId, 'SPOT', o.baseAsset, 0, -qty);
-        await updateWallet(t, o.userId, 'SPOT', o.quoteAsset, Math.max(0, tot - fee), 0);
+        writeWallet(t, o.userId, 'SPOT', o.baseAsset, bSnap, 0, -qty, now);
+        writeWallet(t, o.userId, 'SPOT', o.quoteAsset, qSnap, Math.max(0, tot - fee), 0, now);
       }
-      t.update(ref, { status: 'FILLED', filledQuantityStr: String(qty), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      t.update(ref, { status: 'FILLED', filledQuantityStr: String(qty), updatedAt: now });
     });
     spotOrders.delete(path);
     lastAction = `Spot:${o.symbol}`;
+    lastErr = 'None';
   } catch (e) { lastErr = 'Spot:' + e.message; } finally { locks.delete(path); }
 }
 
@@ -71,12 +76,16 @@ async function execFutOrder(path, ref, o) {
   if (locks.has(path)) return; locks.add(path);
   try {
     await db.runTransaction(async t => {
-      const f = await t.get(ref);
+      const wRef = db.collection('users').doc(o.userId).collection('wallets');
+      const [f, wSnap] = await Promise.all([
+        t.get(ref),
+        t.get(wRef.where('accountType', '==', 'FUTURES').where('asset', '==', 'USDT').limit(1))
+      ]);
       if (!f.exists || !['OPEN', 'PENDING'].includes((f.data().status || '').toUpperCase())) return;
       const now = admin.firestore.FieldValue.serverTimestamp(), price = parseFloat(o.priceStr || 0);
       const side = (o.side || '').toUpperCase() === 'BUY' ? 'LONG' : 'SHORT';
       const margin = parseFloat(o.marginStr || 0), qty = parseFloat(o.quantityStr || 0), lev = o.leverage || 1;
-      await updateWallet(t, o.userId, 'FUTURES', 'USDT', 0, -margin);
+      writeWallet(t, o.userId, 'FUTURES', 'USDT', wSnap, 0, -margin, now);
       const liq = side === 'LONG' ? price * (1 - 0.9 / lev) : price * (1 + 0.9 / lev);
       const posData = {
         userId: o.userId, symbol: o.symbol, contractType: o.contractType || 'USDM', side,
@@ -98,12 +107,17 @@ async function closePos(path, ref, p, closePrice) {
   if (locks.has(path)) return; locks.add(path);
   try {
     await db.runTransaction(async t => {
-      const f = await t.get(ref);
+      const wRef = db.collection('users').doc(p.userId).collection('wallets');
+      const [f, wSnap] = await Promise.all([
+        t.get(ref),
+        t.get(wRef.where('accountType', '==', 'FUTURES').where('asset', '==', 'USDT').limit(1))
+      ]);
       if (!f.exists || (f.data().status || '').toUpperCase() !== 'OPEN') return;
+      const now = admin.firestore.FieldValue.serverTimestamp();
       const entry = parseFloat(p.entryPriceStr || 0), qty = parseFloat(p.quantityStr || 0), margin = parseFloat(p.marginStr || 0);
       const pnl = (p.side || '').toUpperCase() === 'LONG' ? (closePrice - entry) * qty : (entry - closePrice) * qty;
-      await updateWallet(t, p.userId, 'FUTURES', 'USDT', Math.max(0, margin + pnl), 0);
-      t.update(ref, { status: 'CLOSED', realizedPnlStr: pnl.toFixed(6), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      writeWallet(t, p.userId, 'FUTURES', 'USDT', wSnap, Math.max(0, margin + pnl), 0, now);
+      t.update(ref, { status: 'CLOSED', realizedPnlStr: pnl.toFixed(6), updatedAt: now });
     });
     futPos.delete(path);
     lastAction = `Pos:${p.symbol}`;
@@ -179,13 +193,15 @@ setInterval(async () => {
     } catch (e) {}
   }));
   evaluateAll();
-}, 700);
+}, 600);
 
 connectSpotWs();
 
 app.get('/ping', (req, res) => res.status(200).send('OK'));
 
 app.get('/', (req, res) => {
-  res.send(`OK | BTC:${futPrices.get('BTCUSDT') || 'N/A'} | Spot:${spotOrders.size} Fut:${futOrders.size} Pos:${futPos.size} | Act:${lastAction} | Err:${lastErr}`);
+  let tpsl = 0;
+  futPos.forEach(v => { if (parseFloat(v.data.tpPriceStr || 0) > 0 || parseFloat(v.data.slPriceStr || 0) > 0) tpsl++; });
+  res.send(`OK | BTC:${futPrices.get('BTCUSDT') || 'N/A'} | Spot:${spotOrders.size} Fut:${futOrders.size} Pos:${futPos.size} TPSL:${tpsl} | Act:${lastAction} | Err:${lastErr}`);
 });
 app.listen(process.env.PORT || 3000);
