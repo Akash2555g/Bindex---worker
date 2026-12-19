@@ -9,7 +9,7 @@ const app = express();
 
 const spotOrders = new Map(), futOrders = new Map(), futPos = new Map(), locks = new Set();
 const spotPrices = new Map(), futPrices = new Map();
-let lastErr = 'None';
+let lastErr = 'None', lastAction = 'None';
 
 function listen(col, map, statuses) {
   db.collectionGroup(col).onSnapshot(snap => {
@@ -63,6 +63,7 @@ async function execSpot(path, ref, o) {
       t.update(ref, { status: 'FILLED', filledQuantityStr: String(qty), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
     });
     spotOrders.delete(path);
+    lastAction = `Spot:${o.symbol}`;
   } catch (e) { lastErr = 'Spot:' + e.message; } finally { locks.delete(path); }
 }
 
@@ -89,6 +90,7 @@ async function execFutOrder(path, ref, o) {
       t.update(ref, { status: 'FILLED', updatedAt: now });
     });
     futOrders.delete(path);
+    lastAction = `Fut:${o.symbol}`;
   } catch (e) { lastErr = 'Fut:' + e.message; } finally { locks.delete(path); }
 }
 
@@ -104,6 +106,7 @@ async function closePos(path, ref, p, closePrice) {
       t.update(ref, { status: 'CLOSED', realizedPnlStr: pnl.toFixed(6), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
     });
     futPos.delete(path);
+    lastAction = `Pos:${p.symbol}`;
   } catch (e) { lastErr = 'Pos:' + e.message; } finally { locks.delete(path); }
 }
 
@@ -135,7 +138,7 @@ function evaluateAll() {
   }
 }
 
-function connectGlobalSpot() {
+function connectSpotWs() {
   const ws = new WebSocket('wss://data-stream.' + 'binance.vision/ws/!miniTicker@arr');
   ws.on('message', raw => {
     try {
@@ -143,67 +146,46 @@ function connectGlobalSpot() {
       evaluateAll();
     } catch (e) {}
   });
-  ws.on('close', () => setTimeout(connectGlobalSpot, 2000));
-  ws.on('error', () => {});
-}
-
-function connectGlobalFutures() {
-  const ws = new WebSocket('wss://stream.' + 'bybit' + '.com/v5/public/linear');
-  let timer;
-  ws.on('open', () => {
-    timer = setInterval(() => {
-      if (ws.readyState !== WebSocket.OPEN) return;
-      ws.send(JSON.stringify({ op: 'ping' }));
-      const syms = new Set(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'STARUSDT']);
-      futOrders.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
-      futPos.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
-      ws.send(JSON.stringify({ op: 'subscribe', args: [...syms].map(s => `tickers.${s}`) }));
-    }, 2500);
-  });
-  ws.on('message', raw => {
-    try {
-      const msg = JSON.parse(raw);
-      if (msg.data && msg.data.symbol && msg.data.lastPrice) {
-        futPrices.set(msg.data.symbol, parseFloat(msg.data.lastPrice));
-        evaluateAll();
-      }
-    } catch (e) {}
-  });
-  ws.on('close', () => { clearInterval(timer); setTimeout(connectGlobalFutures, 2000); });
+  ws.on('close', () => setTimeout(connectSpotWs, 2000));
   ws.on('error', () => {});
 }
 
 setInterval(async () => {
-  const syms = new Set(['BTCUSDT']);
+  const syms = new Set(['BTCUSDT', 'STARUSDT']);
   futOrders.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
   futPos.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
   spotOrders.forEach(v => syms.add((v.data.symbol || '').replace('/', '').toUpperCase()));
 
-  const bybitUrl = 'https://api.' + 'bybit' + '.com/v5/market/tickers?category=linear&symbol=';
+  const mexcUrl = 'https://contract.' + 'mexc' + '.com/api/v1/contract/ticker?symbol=';
+  const gateUrl = 'https://api.' + 'gateio' + '.ws/api/v4/futures/usdt/tickers?contract=';
   const visionUrl = 'https://data-api.' + 'binance.vision/api/v3/ticker/price?symbol=';
 
   await Promise.all([...syms].map(async s => {
+    const u = s.endsWith('USDT') ? s.replace('USDT', '_USDT') : s;
     try {
-      const r1 = await fetch(bybitUrl + s);
+      const r1 = await fetch(mexcUrl + u);
       const d1 = await r1.json();
-      if (d1?.result?.list?.[0]?.lastPrice) { futPrices.set(s, parseFloat(d1.result.list[0].lastPrice)); return; }
+      if (d1?.data?.lastPrice) { futPrices.set(s, parseFloat(d1.data.lastPrice)); return; }
     } catch (e) {}
     try {
-      const r2 = await fetch(visionUrl + s);
+      const r2 = await fetch(gateUrl + u);
       const d2 = await r2.json();
-      if (d2?.price) spotPrices.set(s, parseFloat(d2.price));
+      if (Array.isArray(d2) && d2[0]?.last) { futPrices.set(s, parseFloat(d2[0].last)); return; }
+    } catch (e) {}
+    try {
+      const r3 = await fetch(visionUrl + s);
+      const d3 = await r3.json();
+      if (d3?.price) spotPrices.set(s, parseFloat(d3.price));
     } catch (e) {}
   }));
   evaluateAll();
 }, 700);
 
-connectGlobalSpot();
-connectGlobalFutures();
+connectSpotWs();
+
+app.get('/ping', (req, res) => res.status(200).send('OK'));
 
 app.get('/', (req, res) => {
-  const tracked = [];
-  futOrders.forEach(v => tracked.push(`${v.data.symbol}:${futPrices.get(v.data.symbol) || spotPrices.get(v.data.symbol) || 'N/A'}`));
-  futPos.forEach(v => tracked.push(`${v.data.symbol}:${futPrices.get(v.data.symbol) || spotPrices.get(v.data.symbol) || 'N/A'}`));
-  res.send(`Global Engine | BTC:${futPrices.get('BTCUSDT') || 'N/A'} | Tracked:[${tracked.join(', ')}] | Spot:${spotOrders.size} Fut:${futOrders.size} Pos:${futPos.size} | Err:${lastErr}`);
+  res.send(`OK | BTC:${futPrices.get('BTCUSDT') || 'N/A'} | Spot:${spotOrders.size} Fut:${futOrders.size} Pos:${futPos.size} | Act:${lastAction} | Err:${lastErr}`);
 });
 app.listen(process.env.PORT || 3000);
