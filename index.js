@@ -12,10 +12,10 @@ const spotPrices = new Map(), futPrices = new Map();
 let lastErr = 'None', lastAction = 'None';
 
 function listen(col, map, statuses) {
-  db.collectionGroup(col).onSnapshot(snap => {
+  db.collectionGroup(col).where('status', 'in', statuses).onSnapshot(snap => {
     snap.docChanges().forEach(c => {
-      const d = c.doc.data(), st = (d.status || '').toUpperCase();
-      if (c.type !== 'removed' && statuses.includes(st)) map.set(c.doc.ref.path, { ref: c.doc.ref, data: d });
+      const d = c.doc.data();
+      if (c.type !== 'removed') map.set(c.doc.ref.path, { ref: c.doc.ref, data: d });
       else map.delete(c.doc.ref.path);
     });
   }, e => { lastErr = col + ':' + e.message; });
